@@ -190,6 +190,7 @@ export function SectorChatwootLiveSection({
           inboxId={inboxId}
           teamId={teamId}
           inboxName={inboxName}
+          sectorName={sectorName}
           initialMonth={month}
           onClose={() => setBacklogOpen(false)}
         />

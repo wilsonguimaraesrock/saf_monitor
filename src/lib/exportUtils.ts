@@ -471,3 +471,363 @@ export function exportDashboardPdf(payload: ExportReportPayload, customFilename?
 
   doc.save(filename);
 }
+
+// ---------------------------------------------------------------------------
+// Exportação do Backlog de Atendimento WhatsApp por Departamento (CSV e PDF)
+// ---------------------------------------------------------------------------
+
+export interface BacklogExportRow {
+  contactName: string;
+  contactPhone: string;
+  unidade: string;
+  departamento: string;
+  subdepartamento: string;
+  assunto: string;
+  origem: string;
+  status: string;
+  assigneeName: string;
+  createdAtLabel: string;
+  csatRating: number | null;
+  csatFeedback: string;
+}
+
+export interface BacklogExportPayload {
+  sectorName: string;
+  inboxName: string;
+  periodLabel: string;
+  filterSummary: string;
+  generatedAt: string;
+  summary: {
+    total: number;
+    resolved: number;
+    open: number;
+    csatAvg: number | null;
+    csatCount: number;
+    csatIsMonthGlobal: boolean;
+  };
+  rows: BacklogExportRow[];
+}
+
+function csvCell(value: string | number | null | undefined): string {
+  const str = String(value ?? '').replace(/\r?\n/g, ' ').trim();
+  return `"${str.replace(/"/g, '""')}"`;
+}
+
+function pdfText(value: string | null | undefined): string {
+  // jsPDF helvetica não suporta emojis/pictografias; remove para evitar caracteres corrompidos
+  return String(value ?? '')
+    .replace(/\p{Extended_Pictographic}/gu, '')
+    .replace(/\s+\n/g, '\n')
+    .trim();
+}
+
+/**
+ * Gera e dispara o download do CSV do Backlog WhatsApp com BOM UTF-8 e ';'.
+ */
+export function exportBacklogCsv(payload: BacklogExportPayload, customFilename?: string): void {
+  const lines: string[] = [];
+
+  lines.push('ROCKFELLER — RELATORIO DE BACKLOG WHATSAPP');
+  lines.push(`Departamento / Setor:;${csvCell(payload.sectorName)}`);
+  lines.push(`Canal:;${csvCell(payload.inboxName)}`);
+  lines.push(`Periodo:;${csvCell(payload.periodLabel)}`);
+  lines.push(`Filtros aplicados:;${csvCell(payload.filterSummary)}`);
+  lines.push(`Emitido em:;${csvCell(payload.generatedAt)}`);
+  lines.push('');
+
+  lines.push('RESUMO DO BACKLOG');
+  lines.push('Metrica;Valor');
+  lines.push(`Total de Conversas;${payload.summary.total}`);
+  lines.push(`Resolvidas;${payload.summary.resolved}`);
+  lines.push(`Em Aberto / Pendentes;${payload.summary.open}`);
+  lines.push(
+    `CSAT Medio;${
+      payload.summary.csatAvg !== null
+        ? csvCell(`${payload.summary.csatAvg} (${payload.summary.csatCount} avaliacoes)`)
+        : '—'
+    }`
+  );
+  lines.push('');
+
+  lines.push('CONVERSAS LISTADAS');
+  lines.push([
+    '#',
+    'Contato',
+    'Telefone',
+    'Escola / Unidade',
+    'Departamento',
+    'Subdepartamento',
+    'Assunto',
+    'Origem',
+    'Status',
+    'Agente',
+    'Data de Abertura',
+    'CSAT',
+    'Feedback CSAT',
+  ].join(';'));
+
+  payload.rows.forEach((r, idx) => {
+    lines.push([
+      idx + 1,
+      csvCell(r.contactName),
+      csvCell(r.contactPhone || '—'),
+      csvCell(r.unidade || '—'),
+      csvCell(r.departamento || '—'),
+      csvCell(r.subdepartamento || '—'),
+      csvCell(r.assunto || '—'),
+      csvCell(r.origem),
+      csvCell(r.status),
+      csvCell(r.assigneeName || 'Nao atribuido'),
+      csvCell(r.createdAtLabel),
+      r.csatRating !== null ? r.csatRating : '—',
+      csvCell(r.csatFeedback || '—'),
+    ].join(';'));
+  });
+
+  const csvContent = '\uFEFF' + lines.join('\r\n');
+  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+
+  const filename =
+    customFilename ||
+    `backlog-${slugify(payload.sectorName)}-${slugify(payload.periodLabel)}.csv`;
+
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+/**
+ * Gera e dispara o download do relatório PDF (Landscape A4) do Backlog WhatsApp.
+ */
+export function exportBacklogPdf(payload: BacklogExportPayload, customFilename?: string): void {
+  const doc = new jsPDF({
+    orientation: 'landscape',
+    unit: 'mm',
+    format: 'a4',
+  });
+
+  const pageWidth = 297;
+  const pageHeight = 210;
+  const marginX = 12;
+
+  // 1. Barra superior em Laranja Rockfeller
+  doc.setFillColor(234, 88, 12);
+  doc.rect(0, 0, pageWidth, 5.5, 'F');
+
+  // 2. Cabeçalho
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(16);
+  doc.setTextColor(234, 88, 12);
+  doc.text('ROCKFELLER', marginX, 15);
+
+  doc.setFontSize(12);
+  doc.setTextColor(30, 41, 59);
+  doc.text(`BACKLOG WHATSAPP — ${payload.sectorName.toUpperCase()}`, marginX, 21);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.5);
+  doc.setTextColor(100, 116, 139);
+  doc.text(`Canal: ${payload.inboxName} · Histórico detalhado de atendimentos`, marginX, 26);
+
+  // Box de Metadados
+  const metaW = 104;
+  const metaX = pageWidth - marginX - metaW;
+  const metaY = 9.5;
+  const metaH = 18;
+
+  doc.setFillColor(248, 250, 252);
+  doc.setDrawColor(226, 232, 240);
+  doc.roundedRect(metaX, metaY, metaW, metaH, 2, 2, 'FD');
+
+  const truncateMeta = (text: string, max = 46) =>
+    text.length > max ? `${text.slice(0, max - 1)}…` : text;
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.5);
+  doc.setTextColor(71, 85, 105);
+  doc.text('Período:', metaX + 3, metaY + 5);
+  doc.setFont('helvetica', 'normal');
+  doc.text(truncateMeta(payload.periodLabel), metaX + 20, metaY + 5);
+
+  doc.setFont('helvetica', 'bold');
+  doc.text('Filtros:', metaX + 3, metaY + 10);
+  doc.setFont('helvetica', 'normal');
+  doc.text(truncateMeta(payload.filterSummary), metaX + 20, metaY + 10);
+
+  doc.setFont('helvetica', 'bold');
+  doc.text('Emitido em:', metaX + 3, metaY + 15);
+  doc.setFont('helvetica', 'normal');
+  doc.text(payload.generatedAt, metaX + 20, metaY + 15);
+
+  // 3. KPI Cards
+  const kpis = [
+    {
+      label: 'CONVERSAS',
+      val: String(payload.summary.total),
+      sub: 'no recorte exibido',
+      color: [100, 116, 139],
+      valColor: [30, 41, 59],
+    },
+    {
+      label: 'RESOLVIDAS',
+      val: String(payload.summary.resolved),
+      sub: payload.summary.total > 0
+        ? `${Math.round((100 * payload.summary.resolved) / payload.summary.total)}% do total`
+        : '—',
+      color: [16, 185, 129],
+      valColor: [5, 150, 105],
+    },
+    {
+      label: 'EM ABERTO / OUTROS',
+      val: String(payload.summary.open),
+      sub: 'abertas, pendentes ou pausadas',
+      color: [59, 130, 246],
+      valColor: [37, 99, 235],
+    },
+    {
+      label: 'CSAT MÉDIO',
+      val: payload.summary.csatAvg !== null ? String(payload.summary.csatAvg) : '—',
+      sub: payload.summary.csatCount > 0
+        ? `${payload.summary.csatCount} ${payload.summary.csatCount === 1 ? 'avaliação' : 'avaliações'}${payload.summary.csatIsMonthGlobal ? ' no período' : ''}`
+        : 'sem avaliações',
+      color: [245, 158, 11],
+      valColor: [217, 119, 6],
+    },
+  ];
+
+  const kpiY = 31;
+  const totalAvailableWidth = pageWidth - 2 * marginX;
+  const kpiGap = 3;
+  const kpiW = (totalAvailableWidth - (kpis.length - 1) * kpiGap) / kpis.length;
+  const kpiH = 17.5;
+
+  kpis.forEach((kpi, idx) => {
+    const x = marginX + idx * (kpiW + kpiGap);
+    doc.setFillColor(255, 255, 255);
+    doc.setDrawColor(226, 232, 240);
+    doc.roundedRect(x, kpiY, kpiW, kpiH, 1.5, 1.5, 'FD');
+
+    doc.setFillColor(kpi.color[0], kpi.color[1], kpi.color[2]);
+    doc.rect(x, kpiY, kpiW, 1.2, 'F');
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(6);
+    doc.setTextColor(100, 116, 139);
+    doc.text(kpi.label, x + 2.5, kpiY + 4.8);
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(11);
+    doc.setTextColor(kpi.valColor[0], kpi.valColor[1], kpi.valColor[2]);
+    doc.text(kpi.val, x + 2.5, kpiY + 11);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(5.5);
+    doc.setTextColor(148, 163, 184);
+    doc.text(kpi.sub, x + 2.5, kpiY + 15.2);
+  });
+
+  // 4. Tabela de conversas
+  const tableY = kpiY + kpiH + 5;
+  const tableBody = payload.rows.map((r, idx) => {
+    const contactText = pdfText(r.contactName) || '—';
+    const deptoText = r.departamento
+      ? (r.subdepartamento
+          ? `${pdfText(r.departamento)}\n${pdfText(r.subdepartamento)}`
+          : pdfText(r.departamento))
+      : '—';
+    const feedback = pdfText(r.csatFeedback);
+
+    return [
+      String(idx + 1),
+      r.contactPhone ? `${contactText}\n${r.contactPhone}` : contactText,
+      pdfText(r.unidade) || '—',
+      deptoText,
+      pdfText(r.assunto) || '—',
+      r.origem,
+      r.status,
+      pdfText(r.assigneeName) || 'Não atribuído',
+      r.createdAtLabel,
+      r.csatRating !== null
+        ? (feedback ? `${r.csatRating}/5\n${feedback.slice(0, 32)}` : `${r.csatRating}/5`)
+        : '—',
+    ];
+  });
+
+  autoTable(doc, {
+    startY: tableY,
+    margin: { left: marginX, right: marginX, bottom: 15 },
+    head: [[
+      '#',
+      'Contato',
+      'Escola',
+      'Depto / Subdepto',
+      'Assunto',
+      'Origem',
+      'Status',
+      'Agente',
+      'Data',
+      'CSAT',
+    ]],
+    body: tableBody,
+    theme: 'grid',
+    styles: {
+      font: 'helvetica',
+      fontSize: 7.5,
+      cellPadding: 2,
+      textColor: [30, 41, 59],
+      lineColor: [226, 232, 240],
+      lineWidth: 0.15,
+      valign: 'middle',
+      overflow: 'linebreak',
+    },
+    headStyles: {
+      fontStyle: 'bold',
+      fontSize: 7.2,
+      textColor: [51, 65, 85],
+      fillColor: [248, 250, 252],
+    },
+    columnStyles: {
+      0: { halign: 'center', cellWidth: 9 },
+      1: { cellWidth: 42 },
+      2: { cellWidth: 30 },
+      3: { cellWidth: 34 },
+      4: { cellWidth: 44 },
+      5: { halign: 'center', cellWidth: 20 },
+      6: { halign: 'center', cellWidth: 22 },
+      7: { cellWidth: 30 },
+      8: { halign: 'center', cellWidth: 24 },
+      9: { halign: 'center', cellWidth: 18 },
+    },
+    alternateRowStyles: {
+      fillColor: [253, 254, 255],
+    },
+    didDrawPage: (data) => {
+      const pageStr = `Página ${data.pageNumber} de ${doc.getNumberOfPages()}`;
+      doc.setFontSize(7);
+      doc.setTextColor(148, 163, 184);
+      doc.setDrawColor(226, 232, 240);
+      doc.line(marginX, pageHeight - 10, pageWidth - marginX, pageHeight - 10);
+      doc.text(
+        `Backlog WhatsApp · ${payload.sectorName} · ${payload.periodLabel}`,
+        marginX,
+        pageHeight - 6
+      );
+      doc.text(
+        `Rockfeller Franquias · ${pageStr}`,
+        pageWidth - marginX - 45,
+        pageHeight - 6
+      );
+    },
+  });
+
+  const filename =
+    customFilename ||
+    `backlog-${slugify(payload.sectorName)}-${slugify(payload.periodLabel)}.pdf`;
+
+  doc.save(filename);
+}

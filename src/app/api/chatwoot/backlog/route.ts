@@ -125,22 +125,23 @@ async function fetchConversationsForStatus(
   teamId: number,
   status: string,
   since: number,
+  until: number,
   maxPages = 6
 ): Promise<RawConv[]> {
   const all: RawConv[] = [];
 
   for (let page = 1; page <= maxPages; page++) {
     const data = await cwFetch<{ data: { payload: RawConv[] } }>(
-      `/conversations?status=${status}&inbox_id=${inboxId}&team_id=${teamId}&page=${page}`
+      `/conversations?status=${status}&inbox_id=${inboxId}&team_id=${teamId}&sort_by=created_at_desc&page=${page}`
     );
     const payload = data?.data?.payload ?? [];
     if (payload.length === 0) break;
 
-    // Filter to current month and stop paginating if all are older
-    const inRange = payload.filter((c) => c.created_at >= since);
+    const inRange = payload.filter((c) => c.created_at >= since && c.created_at < until);
     all.push(...inRange);
 
-    // If the oldest item on this page is before `since`, no need to fetch more
+    // Como sort_by=created_at_desc ordena por data de criação decrescente,
+    // quando o item mais antigo da página já for anterior a `since` podemos parar.
     const oldest = payload[payload.length - 1]?.created_at ?? 0;
     if (oldest < since) break;
   }
@@ -148,36 +149,66 @@ async function fetchConversationsForStatus(
   return all;
 }
 
+function isValidYmd(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [y, m, d] = value.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
-  const inboxId  = Number(searchParams.get('inboxId'));
-  const teamId   = Number(searchParams.get('teamId')) || 0;
+  const inboxId    = Number(searchParams.get('inboxId'));
+  const teamId     = Number(searchParams.get('teamId')) || 0;
   const monthParam = searchParams.get('month'); // "YYYY-MM"
+  const startParam = searchParams.get('start'); // "YYYY-MM-DD"
+  const endParam   = searchParams.get('end');   // "YYYY-MM-DD"
 
   if (!inboxId || !teamId) {
     return NextResponse.json({ error: 'inboxId e teamId obrigatórios' }, { status: 400 });
   }
 
-  // Compute month boundaries
-  const now = new Date();
-  let year = now.getFullYear();
-  let month = now.getMonth(); // 0-indexed
+  let since: number;
+  let until: number;
+  let resolvedMonth: string | null = null;
+  let isCustomRange = false;
 
-  if (monthParam) {
-    const [y, m] = monthParam.split('-').map(Number);
-    if (y && m) { year = y; month = m - 1; }
+  if (startParam || endParam) {
+    if (!startParam || !endParam || !isValidYmd(startParam) || !isValidYmd(endParam) || startParam > endParam) {
+      return NextResponse.json({ error: 'Período de datas inválido.' }, { status: 400 });
+    }
+    isCustomRange = true;
+    since = Math.floor(new Date(`${startParam}T00:00:00-03:00`).getTime() / 1000);
+    until = Math.floor(new Date(`${endParam}T23:59:59-03:00`).getTime() / 1000) + 1;
+  } else {
+    const now = new Date();
+    let year = now.getUTCFullYear();
+    let month = now.getUTCMonth(); // 0-indexed
+
+    if (monthParam) {
+      if (!/^\d{4}-\d{2}$/.test(monthParam)) {
+        return NextResponse.json({ error: 'Mês inválido.' }, { status: 400 });
+      }
+      const [y, m] = monthParam.split('-').map(Number);
+      if (m < 1 || m > 12) {
+        return NextResponse.json({ error: 'Mês inválido.' }, { status: 400 });
+      }
+      year = y;
+      month = m - 1;
+    }
+
+    since = Math.floor(Date.UTC(year, month, 1) / 1000);
+    until = Math.floor(Date.UTC(year, month + 1, 1) / 1000);
+    resolvedMonth = `${year}-${String(month + 1).padStart(2, '0')}`;
   }
-
-  const since = Math.floor(new Date(year, month, 1).getTime() / 1000);
-  const until = Math.floor(new Date(year, month + 1, 1).getTime() / 1000);
 
   try {
     // Fetch conversations for all relevant statuses in parallel
     const [resolved, open, pending, snoozed] = await Promise.all([
-      fetchConversationsForStatus(inboxId, teamId, 'resolved', since),
-      fetchConversationsForStatus(inboxId, teamId, 'open', since, 3),
-      fetchConversationsForStatus(inboxId, teamId, 'pending', since, 2),
-      fetchConversationsForStatus(inboxId, teamId, 'snoozed', since, 2),
+      fetchConversationsForStatus(inboxId, teamId, 'resolved', since, until, 30),
+      fetchConversationsForStatus(inboxId, teamId, 'open', since, until, 10),
+      fetchConversationsForStatus(inboxId, teamId, 'pending', since, until, 5),
+      fetchConversationsForStatus(inboxId, teamId, 'snoozed', since, until, 5),
     ]);
 
     const allConversations = [...resolved, ...open, ...pending, ...snoozed];
@@ -245,7 +276,9 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({
       conversations,
       csatMonth,
-      month: `${year}-${String(month + 1).padStart(2, '0')}`,
+      month: resolvedMonth,
+      startDate: isCustomRange ? startParam : null,
+      endDate: isCustomRange ? endParam : null,
     });
   } catch (err) {
     return NextResponse.json({ error: (err as Error).message }, { status: 502 });
